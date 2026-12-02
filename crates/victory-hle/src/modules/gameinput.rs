@@ -528,6 +528,64 @@ fn arrows_dpad(keys: &[KeyState]) -> u32 {
         .fold(0, |bits, (_, bit)| bits | bit)
 }
 
+/// Optional deterministic scripted gamepad input (`VICTORY_AUTOPAD=start_s:BTN:hold_s,...`).
+fn apply_autopad(pads: &mut [Option<PadState>; PADS]) {
+    static SCHED: LazyLock<Vec<(f64, f64, u32)>> = LazyLock::new(|| {
+        let Ok(raw) = std::env::var("VICTORY_AUTOPAD") else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let mut it = part.split(':');
+            let (Some(s), Some(b), Some(d)) = (it.next(), it.next(), it.next()) else {
+                continue;
+            };
+            let (Ok(start), Ok(dur)) = (s.trim().parse::<f64>(), d.trim().parse::<f64>()) else {
+                continue;
+            };
+            let bit = match b.trim().to_ascii_uppercase().as_str() {
+                "A" => A,
+                "B" => B,
+                "X" => X,
+                "Y" => Y,
+                "MENU" | "START" => MENU,
+                "VIEW" => VIEW,
+                "UP" => UP,
+                "DOWN" => DOWN,
+                "LEFT" => LEFT,
+                "RIGHT" => RIGHT,
+                _ => continue,
+            };
+            out.push((start, start + dur.max(0.05), bit));
+        }
+        if !out.is_empty() {
+            tracing::info!(events = out.len(), "gameinput: VICTORY_AUTOPAD active");
+        }
+        out
+    });
+    if SCHED.is_empty() {
+        return;
+    }
+    static AUTO_START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    let t = AUTO_START.elapsed().as_secs_f64();
+    let mut bits = 0u32;
+    for &(s, e, bit) in SCHED.iter() {
+        if t >= s && t <= e {
+            bits |= bit;
+        }
+    }
+    let pad = pads[0].get_or_insert(PadState {
+        buttons: 0,
+        left_trigger: 0.0,
+        right_trigger: 0.0,
+        left_x: 0.0,
+        left_y: 0.0,
+        right_x: 0.0,
+        right_y: 0.0,
+    });
+    pad.buttons |= bits;
+}
+
 #[repr(C)]
 struct Table<const N: usize>([*const (); N]);
 // SAFETY: function addresses only.
@@ -869,7 +927,8 @@ impl Hub {
     fn poll(&self) {
         let (pads, keys, mouse) = {
             let mut source = lock(&self.source);
-            let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            apply_autopad(&mut pads);
             let keys = source.keys();
             let stand_in_active = self.one_pad || pads.iter().all(Option::is_none);
             let mouse = source.mouse_pad(stand_in_active);
